@@ -1,0 +1,8 @@
+src/
+tsconfig.json
+.eslintrc.js
+.prettierrc
+coverage/
+.github/
+jest.config.js
+tests/
