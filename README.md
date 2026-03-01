@@ -70,8 +70,9 @@ export class UploadController {
   }
 
   @Post('gallery')
-  @UseInterceptors(FilesInterceptor('files', 5, {
+  @UseInterceptors(FilesInterceptor('files', {
     dest: './storage/gallery',
+    maxFiles: 5,
     maxFileSize: 10 * 1024 * 1024, // 10MB limit per individual file
   }))
   uploadGallery(@UploadFiles() files: UploadedFileResult[]) {

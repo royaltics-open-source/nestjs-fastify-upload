@@ -12,7 +12,7 @@
   "license": "MIT",
   "repository": {
     "type": "git",
-    "url": "https://github.com/royaltics-solutions/nestjs-fastify-upload"
+    "url": "https://github.com/royaltics-open-source/nestjs-fastify-upload"
   },
   "keywords": [
     "nestjs",
