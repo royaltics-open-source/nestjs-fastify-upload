@@ -1,120 +1,279 @@
-import { createWriteStream } from 'node:fs';
-import { mkdir, unlink } from 'node:fs/promises';
+import { createWriteStream, createReadStream } from 'node:fs';
+import { mkdir, unlink, rename, stat } from 'node:fs/promises';
 import { join, extname } from 'node:path';
+import { tmpdir } from 'node:os';
 import { createHash, randomUUID } from 'node:crypto';
 import { pipeline } from 'node:stream/promises';
 import { PassThrough } from 'node:stream';
 import type { MultipartFile } from '@fastify/multipart';
 import type { FastifyRequest } from 'fastify';
 import { UploadErrors } from './upload.errors';
-import type { UploadOptions, UploadedFileResult } from './upload.types';
+import type {
+  UploadOptions, UploadedFileResult, FilePayload,
+  OptimizeImageOptions,
+} from './upload.types';
 
 const IMAGE_MIMES = new Set(['image/jpeg', 'image/png', 'image/webp', 'image/gif']);
-const DEFAULT_MAX_SIZE = 5 * 1024 * 1024; // 5MB
+const DEFAULT_MAX_SIZE = 5 * 1024 * 1024;
 const MB_DIVISOR = 1024 * 1024;
+
+async function getSharp() {
+  try {
+    return (await import('sharp')).default;
+  } catch {
+    throw new Error('sharp is required for image optimization. Install: npm install sharp');
+  }
+}
+
+function resolveOptimizeOpts(options: UploadOptions): OptimizeImageOptions | undefined {
+  if (options.optimizeImage === true) return {};
+  if (options.optimizeImage && typeof options.optimizeImage === 'object') return options.optimizeImage;
+  if (options.resizeImage) return { w: options.resizeImage.w, h: options.resizeImage.h };
+  return undefined;
+}
+
+function validateFileType(ext: string, mime: string, options: UploadOptions): void {
+  if (options.allowedExtensions?.length && !options.allowedExtensions.includes(ext)) {
+    throw UploadErrors.extNotAllowed(ext, options.allowedExtensions);
+  }
+  if (options.allowedMimeTypes?.length && !options.allowedMimeTypes.includes(mime)) {
+    throw UploadErrors.mimeNotAllowed(mime, options.allowedMimeTypes);
+  }
+}
+
+async function collectStream(data: MultipartFile, maxFileSize: number): Promise<Buffer> {
+  const chunks: Buffer[] = [];
+  let totalSize = 0;
+
+  for await (const chunk of data.file) {
+    totalSize += chunk.length;
+    if (totalSize > maxFileSize) throw UploadErrors.tooLarge(maxFileSize / MB_DIVISOR);
+    chunks.push(chunk);
+  }
+  if (data.file.truncated) throw UploadErrors.tooLarge(maxFileSize / MB_DIVISOR);
+
+  return Buffer.concat(chunks);
+}
+
+async function optimizeBuffer(buffer: Buffer, opts: OptimizeImageOptions, mime: string): Promise<Buffer> {
+  const sharp = await getSharp();
+  let img = sharp(buffer);
+  if (opts.w && opts.h) {
+    img = img.resize(opts.w, opts.h, {
+      fit: 'cover',
+      position: 'center',
+      withoutEnlargement: opts.withoutEnlargement ?? true,
+    });
+  }
+  const fmt = opts.format ?? (mime.split('/')[1] as any);
+  return img
+    .toFormat(fmt, { quality: opts.quality ?? 80 })
+    .toBuffer();
+}
+
+async function optimizeFileOnDisk(sourcePath: string, destPath: string, opts: OptimizeImageOptions, mime: string): Promise<void> {
+  const sharp = await getSharp();
+  const optPath = destPath + '.opt';
+  let img = sharp(sourcePath);
+  if (opts.w && opts.h) {
+    img = img.resize(opts.w, opts.h, {
+      fit: 'cover',
+      position: 'center',
+      withoutEnlargement: opts.withoutEnlargement ?? true,
+    });
+  }
+  const fmt = opts.format ?? (mime.split('/')[1] as any);
+  await img
+    .toFormat(fmt, { quality: opts.quality ?? 80 })
+    .toFile(optPath);
+  await rename(optPath, destPath);
+}
+
+function sha256FromBuffer(buffer: Buffer): string {
+  return createHash('sha256').update(buffer).digest('hex');
+}
+
+async function sha256FromFile(filePath: string): Promise<string> {
+  return new Promise<string>((resolve, reject) => {
+    const hash = createHash('sha256');
+    const rs = createReadStream(filePath);
+    rs.on('data', (chunk) => hash.update(chunk));
+    rs.on('end', () => resolve(hash.digest('hex')));
+    rs.on('error', reject);
+  });
+}
+
+function runOnFileHook(onFile: NonNullable<UploadOptions['onFile']>, buffer: Buffer, meta: {
+  filename: string; mimetype: string; ext: string; size: number; checksum: string;
+}): Promise<Partial<UploadedFileResult>> {
+  const payload: FilePayload = {
+    buffer,
+    filename: meta.filename,
+    mimetype: meta.mimetype,
+    ext: meta.ext,
+    size: meta.size,
+    checksum: meta.checksum,
+  };
+  return onFile(payload);
+}
+
+// ── MEMORY MODE ──────────────────────────────────────────────
+
+async function processMemoryMode(
+  data: MultipartFile,
+  options: {
+    maxFileSize: number; onFile?: UploadOptions['onFile'];
+    ext: string; mime: string; finalName: string; isImage: boolean; optimizeOpts: OptimizeImageOptions | undefined;
+  },
+): Promise<UploadedFileResult> {
+  const { maxFileSize, onFile, ext, mime, finalName, isImage, optimizeOpts } = options;
+  let buffer = await collectStream(data, maxFileSize);
+
+  if (optimizeOpts) {
+    if (!isImage) throw UploadErrors.resizeNotImage();
+    buffer = await optimizeBuffer(buffer, optimizeOpts, mime);
+  }
+
+  const checksum = sha256FromBuffer(buffer);
+  const size = buffer.length;
+  const result: UploadedFileResult = { name: finalName, ext, size, checksum, buffer };
+
+  if (onFile) {
+    Object.assign(result, await runOnFileHook(onFile, buffer, {
+      filename: finalName, mimetype: mime, ext, size, checksum,
+    }));
+  }
+
+  return result;
+}
+
+// ── DISK MODE ────────────────────────────────────────────────
+
+async function streamToTempFile(data: MultipartFile, tempPath: string, maxFileSize: number): Promise<number> {
+  let finalSize = 0;
+  const passThrough = new PassThrough();
+
+  passThrough.on('data', (chunk: Buffer) => {
+    finalSize += chunk.length;
+    if (finalSize > maxFileSize) {
+      passThrough.destroy(UploadErrors.tooLarge(maxFileSize / MB_DIVISOR));
+    }
+  });
+
+  await pipeline(data.file, passThrough, createWriteStream(tempPath));
+
+  if (data.file.truncated || finalSize > maxFileSize) {
+    throw UploadErrors.tooLarge(maxFileSize / MB_DIVISOR);
+  }
+
+  return finalSize;
+}
+
+async function streamToDisk(data: MultipartFile, filePath: string, maxFileSize: number): Promise<{ size: number; checksum: string }> {
+  let finalSize = 0;
+  const writeStream = createWriteStream(filePath);
+  const hashStream = createHash('sha256');
+  const passThrough = new PassThrough();
+
+  passThrough.on('data', (chunk) => {
+    finalSize += chunk.length;
+    if (finalSize > maxFileSize) {
+      passThrough.destroy(UploadErrors.tooLarge(maxFileSize / MB_DIVISOR));
+    } else {
+      hashStream.update(chunk);
+    }
+  });
+
+  await pipeline(data.file, passThrough, writeStream);
+
+  if (data.file.truncated || finalSize > maxFileSize) {
+    throw UploadErrors.tooLarge(maxFileSize / MB_DIVISOR);
+  }
+
+  return { size: finalSize, checksum: hashStream.digest('hex') };
+}
+
+async function processDiskMode(
+  data: MultipartFile,
+  options: Required<Pick<UploadOptions, 'dest' | 'maxFileSize'>> & {
+    ext: string; mime: string; finalName: string; filePath: string; isImage: boolean; optimizeOpts: OptimizeImageOptions | undefined;
+  },
+): Promise<UploadedFileResult> {
+  const { dest, maxFileSize, ext, mime, finalName, filePath, isImage, optimizeOpts } = options;
+  await mkdir(dest, { recursive: true });
+
+  const tempPath = filePath + '.original';
+
+  try {
+    if (optimizeOpts) {
+      if (!isImage) throw UploadErrors.resizeNotImage();
+
+      const streamSize = await streamToTempFile(data, tempPath, maxFileSize);
+      await optimizeFileOnDisk(tempPath, filePath, optimizeOpts, mime);
+
+      const [checksum, stats] = await Promise.all([
+        sha256FromFile(filePath),
+        stat(filePath),
+      ]);
+
+      await unlink(tempPath).catch(() => {});
+
+      return { name: finalName, path: filePath, ext, size: stats.size, checksum };
+    }
+
+    const { size, checksum } = await streamToDisk(data, filePath, maxFileSize);
+    return { name: finalName, path: filePath, ext, size, checksum };
+  } catch (error) {
+    await unlink(filePath).catch(() => {});
+    await unlink(tempPath).catch(() => {});
+    throw error;
+  }
+}
+
+// ── ORCHESTRATOR ─────────────────────────────────────────────
 
 async function processFile(
   data: MultipartFile,
   options: UploadOptions,
 ): Promise<UploadedFileResult> {
-  const { dest, maxFileSize = DEFAULT_MAX_SIZE, allowedExtensions, allowedMimeTypes, resizeImage } = options;
+  const {
+    dest: rawDest,
+    storage = 'disk',
+    maxFileSize = DEFAULT_MAX_SIZE,
+    allowedExtensions,
+    allowedMimeTypes,
+    onFile,
+  } = options;
+
   const ext = extname(data.filename).toLowerCase();
   const mime = data.mimetype;
-
-  if (allowedExtensions?.length && !allowedExtensions.includes(ext)) {
-    throw UploadErrors.extNotAllowed(ext, allowedExtensions);
-  }
-
-  if (allowedMimeTypes?.length && !allowedMimeTypes.includes(mime)) {
-    throw UploadErrors.mimeNotAllowed(mime, allowedMimeTypes);
-  }
-
-  await mkdir(dest, { recursive: true });
+  validateFileType(ext, mime, { allowedExtensions, allowedMimeTypes });
 
   const finalName = `${randomUUID()}${ext}`;
-  const filePath = join(dest, finalName);
-  const isImage = IMAGE_MIMES.has(mime);
+  const optimizeOpts = resolveOptimizeOpts(options);
 
-  let finalSize = 0;
-  let finalChecksum = '';
-
-  try {
-    if (resizeImage) {
-      if (!isImage) throw UploadErrors.resizeNotImage();
-
-      const chunks: Buffer[] = [];
-      let totalSize = 0;
-
-      for await (const chunk of data.file) {
-        totalSize += chunk.length;
-        if (totalSize > maxFileSize) throw UploadErrors.tooLarge(maxFileSize / MB_DIVISOR);
-        chunks.push(chunk);
-      }
-
-      if (data.file.truncated) throw UploadErrors.tooLarge(maxFileSize / MB_DIVISOR);
-
-      const buffer = Buffer.concat(chunks);
-      
-      // Dynamic import to minimize memory footprint when resize is not used (lazy loading)
-      const { Jimp } = await import('jimp');
-      const image = await Jimp.read(buffer as unknown as Buffer);
-      image.cover({ w: resizeImage.w, h: resizeImage.h });
-      const finalBuffer = await image.getBuffer(mime as any) as unknown as Buffer;
-
-      finalSize = finalBuffer.length;
-      finalChecksum = createHash('sha256').update(finalBuffer).digest('hex');
-
-      const writeStream = createWriteStream(filePath);
-      writeStream.write(finalBuffer);
-      writeStream.end();
-
-      await new Promise((resolve, reject) => {
-        writeStream.on('finish', resolve);
-        writeStream.on('error', reject);
-      });
-    } else {
-      // High-performance direct-to-disk streaming processing without holding the file into RAM
-      const writeStream = createWriteStream(filePath);
-      const hashStream = createHash('sha256');
-      const passThrough = new PassThrough();
-
-      passThrough.on('data', (chunk) => {
-        finalSize += chunk.length;
-        if (finalSize > maxFileSize) {
-          passThrough.destroy(UploadErrors.tooLarge(maxFileSize / MB_DIVISOR));
-        } else {
-          hashStream.update(chunk);
-        }
-      });
-
-      await pipeline(data.file, passThrough, writeStream);
-
-      // Verify multipart payload size constraint reached via truncation limits or chunk measurement
-      if (data.file.truncated || finalSize > maxFileSize) {
-        throw UploadErrors.tooLarge(maxFileSize / MB_DIVISOR);
-      }
-
-      finalChecksum = hashStream.digest('hex');
-    }
-
-    return {
-      name: finalName,
-      path: filePath,
-      ext,
-      size: finalSize,
-      checksum: finalChecksum,
-    };
-  } catch (error) {
-    // Graceful error handling: Clean up any partial artifacts to avoid space leakage
-    await unlink(filePath).catch(() => {});
-    throw error;
+  if (storage === 'memory') {
+    return processMemoryMode(data, {
+      maxFileSize, onFile, ext, mime, finalName,
+      isImage: IMAGE_MIMES.has(mime),
+      optimizeOpts,
+    });
   }
+
+  const dest = rawDest ?? tmpdir();
+  const filePath = join(dest, finalName);
+
+  return processDiskMode(data, {
+    dest, maxFileSize, ext, mime, finalName, filePath,
+    isImage: IMAGE_MIMES.has(mime),
+    optimizeOpts,
+  });
 }
 
 export async function uploadSingle(
   req: FastifyRequest,
   expectedField?: string,
-  options: UploadOptions = { dest: './' },
+  options: UploadOptions = { dest: tmpdir() },
 ): Promise<UploadedFileResult> {
   const data = await req.file({
     limits: { fileSize: options.maxFileSize ?? DEFAULT_MAX_SIZE },
@@ -129,7 +288,7 @@ export async function uploadSingle(
 export async function uploadMultiple(
   req: FastifyRequest,
   expectedField?: string,
-  options: UploadOptions = { dest: './' },
+  options: UploadOptions = { dest: tmpdir() },
 ): Promise<UploadedFileResult[]> {
   const max = options.maxFiles ?? 10;
   const results: UploadedFileResult[] = [];
