@@ -14,6 +14,7 @@ Engineered for scale and high concurrency, with optional in-memory processing fo
 - **Secure by Default**: Validates MIME types, file extensions, and file sizes strictly.
 - **Minimal Dependencies**: Only `@fastify/multipart` and `@fastify/busboy`. Sharp is optional.
 - **Easy NestJS Integration**: Custom intuitive decorators for handling `@UploadFile()` and `@UploadFiles()`.
+- **Form fields → `req.body`**: After consuming the file stream(s), non-file multipart fields are merged into `req.body` for `@Body()`.
 
 ## Installation
 

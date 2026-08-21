@@ -5,13 +5,50 @@ import { tmpdir } from 'node:os';
 import { createHash, randomUUID } from 'node:crypto';
 import { pipeline } from 'node:stream/promises';
 import { PassThrough } from 'node:stream';
-import type { MultipartFile } from '@fastify/multipart';
+import type { Multipart, MultipartFields, MultipartFile, MultipartValue } from '@fastify/multipart';
 import type { FastifyRequest } from 'fastify';
 import { UploadErrors } from './upload.errors';
 import type {
   UploadOptions, UploadedFileResult, FilePayload,
   OptimizeImageOptions,
 } from './upload.types';
+
+type RequestWithBody = FastifyRequest & { body?: Record<string, unknown> };
+
+function isMultipartValue(part: Multipart): part is MultipartValue {
+  return part.type === 'field';
+}
+
+/** Extrae valores de texto de MultipartFields (ignora parts tipo file). */
+export function extractMultipartFieldValues(fields?: MultipartFields): Record<string, unknown> {
+  if (!fields) return {};
+  const result: Record<string, unknown> = {};
+
+  for (const [key, part] of Object.entries(fields)) {
+    if (!part) continue;
+    if (Array.isArray(part)) {
+      const values = part.filter(isMultipartValue).map((p) => p.value);
+      if (values.length === 1) result[key] = values[0];
+      else if (values.length > 1) result[key] = values;
+      continue;
+    }
+    if (isMultipartValue(part)) result[key] = part.value;
+  }
+
+  return result;
+}
+
+/** Adjunta campos no-file a req.body tras consumir el stream multipart. */
+export function attachMultipartFieldsToBody(req: FastifyRequest, fields?: MultipartFields): void {
+  const values = extractMultipartFieldValues(fields);
+  if (!Object.keys(values).length) return;
+
+  const request = req as RequestWithBody;
+  const current = request.body && typeof request.body === 'object' && !Array.isArray(request.body)
+    ? request.body
+    : {};
+  request.body = { ...current, ...values };
+}
 
 const IMAGE_MIMES = new Set(['image/jpeg', 'image/png', 'image/webp', 'image/gif']);
 const DEFAULT_MAX_SIZE = 5 * 1024 * 1024;
@@ -282,7 +319,10 @@ export async function uploadSingle(
   if (!data) throw UploadErrors.missing();
   if (expectedField && data.fieldname !== expectedField) throw UploadErrors.missing();
 
-  return processFile(data, options);
+  // Leer fields DESPUÉS de consumir el stream para no perder keys que vengan tras el file.
+  const result = await processFile(data, options);
+  attachMultipartFieldsToBody(req, data.fields);
+  return result;
 }
 
 export async function uploadMultiple(
@@ -292,18 +332,26 @@ export async function uploadMultiple(
 ): Promise<UploadedFileResult[]> {
   const max = options.maxFiles ?? 10;
   const results: UploadedFileResult[] = [];
+  let lastFields: MultipartFields | undefined;
 
   const files = req.files({
     limits: { fileSize: options.maxFileSize ?? DEFAULT_MAX_SIZE },
   });
 
   for await (const data of files) {
-    if (expectedField && data.fieldname !== expectedField) continue;
+    if (expectedField && data.fieldname !== expectedField) {
+      // Drenar el stream para no colgar el iterator; conservar fields parseados.
+      data.file.resume();
+      lastFields = data.fields;
+      continue;
+    }
     if (results.length >= max) throw UploadErrors.tooManyFiles(max);
     results.push(await processFile(data, options));
+    lastFields = data.fields;
   }
 
   if (!results.length) throw UploadErrors.missing();
 
+  attachMultipartFieldsToBody(req, lastFields);
   return results;
 }
